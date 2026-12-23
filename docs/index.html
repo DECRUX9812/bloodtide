@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BLOODTIDE — an alien ocean, computed in Blood</title>
+<style>
+:root{--ink:#ffeee9;--dim:#b78d8d;--red:#ff2a3d}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:#050203;color:var(--ink);font-family:ui-monospace,'SFMono-Regular',Menlo,monospace}
+body{background:radial-gradient(120% 90% at 25% 40%,#1c0407 0%,#0a0204 46%,#040102 100%);display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}
+.wrap{display:flex;gap:44px;align-items:center;flex-wrap:wrap;justify-content:center;max-width:1100px}
+video{height:min(86vh,780px);aspect-ratio:9/16;border-radius:14px;background:#000;box-shadow:0 0 0 1px rgba(255,80,90,.18),0 30px 90px rgba(0,0,0,.75),0 0 90px rgba(255,34,56,.12)}
+.panel{max-width:420px}
+.k{font-size:12px;letter-spacing:.32em;color:var(--red);text-transform:uppercase}
+h1{font-family:Impact,'Arial Black',sans-serif;font-weight:400;font-size:clamp(54px,7vw,96px);line-height:.92;letter-spacing:.03em;margin:14px 0 16px;color:#fff3ee;text-shadow:0 0 34px rgba(255,34,56,.55)}
+p{font-size:15px;line-height:1.6;color:#e7c7c3;margin:0 0 18px}
+b{color:#fff;font-weight:400;border-bottom:1px solid rgba(255,42,61,.55)}
+a.btn{display:inline-block;font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:#fff;text-decoration:none;background:linear-gradient(180deg,#ff3548,#c4122a);border:1px solid #ff6a76;border-radius:9px;padding:12px 16px;margin:0 8px 8px 0;box-shadow:0 6px 24px rgba(255,34,56,.35)}
+a.btn.ghost{background:rgba(255,60,74,.08);border-color:rgba(255,80,90,.4);box-shadow:none}
+.foot{margin-top:18px;font-size:11px;line-height:1.7;color:#8f6a6c;letter-spacing:.05em}
+</style></head>
+<body><div class="wrap">
+<video src="bloodtide.mp4" poster="poster.jpg" controls autoplay muted loop playsinline></video>
+<div class="panel">
+  <div class="k">32 s / 1080x1920 / 30 fps / one Blood file</div>
+  <h1>BLOOD<br>TIDE</h1>
+  <p>An alien ocean. <b>3,000 organisms</b>, 7 species, one <b>7&times;7 table</b> of attractions. Nothing is filmed, drawn or stored &mdash; every particle, every pixel and every sample of the score is computed by one <b>Blood</b> program.</p>
+  <a class="btn" href="live.html">Play the live WebAssembly version</a>
+  <a class="btn ghost" href="https://github.com/DECRUX9812/bloodtide">Source on GitHub</a>
+  <div class="foot">Film: out/bloodtide.mp4 &middot; Live: 30 kB wasm compiled from Blood &middot; blood-lang.org<br>No footage / no GPU / no game engine / no JavaScript physics</div>
+</div>
+</div></body></html>
