@@ -2,6 +2,8 @@
 
 **An alien ocean where nothing is filmed, drawn or stored — 3,000 organisms follow one 7×7 table of attractions, and a single Blood program computes every frame and every sample of the soundtrack.**
 
+🌐 **Watch online:** https://decrux9812.github.io/bloodtide/ · live toy: https://decrux9812.github.io/bloodtide/live.html
+
 ▶ **Film:** `out/bloodtide.mp4` — 32.0 s · 1080×1920 (9:16) · 30 fps · H.264 + AAC 48 kHz stereo · −13.3 LUFS
 ▶ **Live toy:** `live/index.html` — one self-contained file (131 KB): the same world compiled to a **30,433-byte WebAssembly binary**, running at ~60 fps in the browser. No WebGL, no GPU, no JavaScript physics.
 
