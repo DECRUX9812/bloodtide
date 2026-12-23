@@ -1,0 +1,277 @@
+namespace live
+
+// ============================================================================
+// BLOODTIDE live — the same particle-life world, compiled to WebAssembly.
+// JS only copies pointers and blits pixels; every particle, force and photon
+// here is computed by Blood.
+// ============================================================================
+
+const WX: f64 = 0.5625
+const WY: f64 = 1.0
+const R0: f64 = 6.0
+const SIGMA0: f64 = 1.9
+const KLEN: u64 = 256
+const TM_MAX: u64 = 65535
+
+@overflow(wrap)
+fn mixmul(a: u64, b: u64) -> u64 { a * b }
+
+@overflow(wrap)
+fn rng_next(mut st: u64) -> u64 {
+    st ^= st << 13
+    st ^= st >> 7
+    st ^= st << 17
+    st * 2685821657736338717u64
+}
+
+fn rnd01(mut st: u64) -> f64 {
+    let x = rng_next(mut st)
+    let u = x >> 11
+    u.to_f64() / 9007199254740992.0
+}
+
+fn force_at(q: f64, a: f64, beta: f64) -> f64 {
+    if q < beta {
+        q / beta - 1.0
+    } else if q < 1.0 {
+        a * (1.0 - std.f64.abs(2.0 * q - 1.0 - beta) / (1.0 - beta))
+    } else {
+        0.0
+    }
+}
+
+fn pal(i: u32) -> (f64, f64, f64) {
+    match i % 8u32 {
+        0u32 => (1.0, 0.10, 0.17)
+        1u32 => (1.0, 0.36, 0.08)
+        2u32 => (1.0, 0.74, 0.26)
+        3u32 => (1.0, 0.14, 0.55)
+        4u32 => (0.58, 0.26, 1.0)
+        5u32 => (0.26, 0.86, 1.0)
+        6u32 => (0.96, 0.93, 0.86)
+        _ => (0.58, 1.0, 0.36),
+    }
+}
+
+@export("bt_genome")
+pub fn bt_genome(mut g: [f64], s: u32, seed: u32) {
+    let st = mixmul(seed.to_u64(), 2654435761u64) + 1234567u64
+    if st == 0 { st = 88172645463325252u64 }
+    for k in 0..(s.to_u64() * s.to_u64()) {
+        let r = rnd01(mut st)
+        g[k] = r * 2.0 - 1.0
+    }
+}
+
+@export("bt_init")
+pub fn bt_init(mut px: [f64], mut py: [f64], mut vx: [f64], mut vy: [f64], mut sp: [u32], n: u32, s: u32, seed: u32) {
+    let st = mixmul(seed.to_u64(), 11400714819323198485u64) + 99u64
+    if st == 0 { st = 88172645463325252u64 }
+    let su = s.to_u64()
+    for i in 0..n.to_u64() {
+        px[i] = rnd01(mut st) * WX
+        py[i] = rnd01(mut st) * WY
+        vx[i] = 0.0
+        vy[i] = 0.0
+        sp[i] = (i % su).to_u32()
+    }
+}
+
+fn wrapcell(c: i64, m: i64) -> u64 {
+    let x = c
+    if x < 0 { x += m }
+    if x >= m { x -= m }
+    x.to_u64()
+}
+
+@export("bt_step")
+pub fn bt_step(mut px: [f64], mut py: [f64], mut vx: [f64], mut vy: [f64], sp: [u32], mut fx: [f64], mut fy: [f64], mut head: [i32], mut nxt: [i32], g: [f64], n: u32, s: u32, rmax: f64, dt: f64, fr: f64, mx: f64, my: f64, mforce: f64) {
+    let nu = n.to_u64()
+    let su = s.to_u64()
+    let nx = (WX / rmax).to_u64()
+    let ny = (WY / rmax).to_u64()
+    let nc = nx * ny
+    let cw = WX / nx.to_f64()
+    let ch = WY / ny.to_f64()
+    for c in 0..nc { head[c] = -1i32 }
+    for i in 0..nu {
+        let ix0 = (px[i] / cw).to_u64()
+        let iy0 = (py[i] / ch).to_u64()
+        let ix = if ix0 >= nx { nx - 1u64 } else { ix0 }
+        let iy = if iy0 >= ny { ny - 1u64 } else { iy0 }
+        let c = iy * nx + ix
+        nxt[i] = head[c]
+        head[c] = i.to_i32()
+    }
+    let rmax2 = rmax * rmax
+    let beta = 0.3
+    let invrmax = 1.0 / rmax
+    let hwx = WX * 0.5
+    let hwy = WY * 0.5
+    let nxi = nx.to_i64()
+    let nyi = ny.to_i64()
+    let mR = 0.26
+    let mR2 = mR * mR
+    for i in 0..nu {
+        let xi = px[i]
+        let yi = py[i]
+        let si = sp[i].to_u64()
+        let ix0 = (xi / cw).to_u64()
+        let iy0 = (yi / ch).to_u64()
+        let ixc = (if ix0 >= nx { nx - 1u64 } else { ix0 }).to_i64()
+        let iyc = (if iy0 >= ny { ny - 1u64 } else { iy0 }).to_i64()
+        let ax = 0.0
+        let ay = 0.0
+        for oy in 0..3u64 {
+            let cy2 = wrapcell(iyc + oy.to_i64() - 1i64, nyi)
+            for ox in 0..3u64 {
+                let cx2 = wrapcell(ixc + ox.to_i64() - 1i64, nxi)
+                let c = cy2 * nx + cx2
+                let j: i64 = head[c].to_i64()
+                while j >= 0 {
+                    let jj = j.to_u64()
+                    if jj != i {
+                        let dx = px[jj] - xi
+                        if dx > hwx { dx -= WX } else if dx < -hwx { dx += WX }
+                        let dy = py[jj] - yi
+                        if dy > hwy { dy -= WY } else if dy < -hwy { dy += WY }
+                        let r2 = dx * dx + dy * dy
+                        if r2 > 0.0 && r2 < rmax2 {
+                            let r = std.f64.sqrt(r2)
+                            let a = g[si * su + sp[jj].to_u64()]
+                            let f = force_at(r * invrmax, a, beta)
+                            let inv = f / r
+                            ax += dx * inv
+                            ay += dy * inv
+                        }
+                    }
+                    j = nxt[jj].to_i64()
+                }
+            }
+        }
+        // pointer: attract (mforce > 0) or repel (mforce < 0)
+        if mforce != 0.0 {
+            let dx = xi - mx
+            if dx > hwx { dx -= WX } else if dx < -hwx { dx += WX }
+            let dy = yi - my
+            if dy > hwy { dy -= WY } else if dy < -hwy { dy += WY }
+            let d2 = dx * dx + dy * dy
+            if d2 > 0.00000001 && d2 < mR2 {
+                let d = std.f64.sqrt(d2)
+                let imp = mforce * (1.0 - d / mR)
+                ax += dx / d * imp
+                ay += dy / d * imp
+            }
+        }
+        fx[i] = ax * rmax
+        fy[i] = ay * rmax
+    }
+    for i in 0..nu {
+        let nvx = vx[i] * fr + fx[i] * dt
+        let nvy = vy[i] * fr + fy[i] * dt
+        let x = px[i] + nvx * dt
+        let y = py[i] + nvy * dt
+        if x < 0.0 { x += WX } else if x >= WX { x -= WX }
+        if y < 0.0 { y += WY } else if y >= WY { y -= WY }
+        vx[i] = nvx
+        vy[i] = nvy
+        px[i] = x
+        py[i] = y
+    }
+}
+
+@export("bt_prepare")
+pub fn bt_prepare(mut kern: [u32], mut tm: [u8], exp_scale: f64) {
+    for i in 0..KLEN {
+        let d2 = i.to_f64() * 0.25
+        let q = d2 / (2.0 * SIGMA0 * SIGMA0)
+        let wt = std.f64.exp(0.0 - q)
+        let wv = if wt < 0.002 { 0.0 } else { wt }
+        kern[i] = (wv * 4096.0).to_u32()
+    }
+    for i in 0..(TM_MAX + 1u64) {
+        let x = i.to_f64() / exp_scale
+        let val = 255.0 * (1.0 - std.f64.exp(0.0 - x))
+        tm[i] = if val > 254.0 { 254u8 } else { val.to_u8() }
+    }
+}
+
+@export("bt_frame")
+pub fn bt_frame(mut fb: [u8], mut cr: [u32], mut cg: [u32], mut cb: [u32], kern: [u32], tm: [u8], px: [f64], py: [f64], sp: [u32], n: u32, w: u32, h: u32, camx: f64, camy: f64, zoom: f64, glow: f64, decay_q: u32) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let np = wu * hu
+    for i in 0..np {
+        cr[i] = (cr[i] * decay_q) >> 8
+        cg[i] = (cg[i] * decay_q) >> 8
+        cb[i] = (cb[i] * decay_q) >> 8
+    }
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let unit = wf / 540.0
+    let scale = (wf / WX) * zoom
+    let hwpx = wf * 0.5
+    let hhpx = hf * 0.5
+    let rpx = R0 * zoom * unit
+    let invz2 = 1.0 / (zoom * unit * zoom * unit)
+    let hwx = WX * 0.5
+    let hwy = WY * 0.5
+    let hwi = w.to_i64()
+    let hhi = h.to_i64()
+    for i in 0..n.to_u64() {
+        let dxw = px[i] - camx
+        if dxw > hwx { dxw -= WX } else if dxw < -hwx { dxw += WX }
+        let dyw = py[i] - camy
+        if dyw > hwy { dyw -= WY } else if dyw < -hwy { dyw += WY }
+        let sx = hwpx + dxw * scale
+        let sy = hhpx + dyw * scale
+        if sx < 0.0 - rpx || sx > wf + rpx || sy < 0.0 - rpx || sy > hf + rpx { continue }
+        let (r, g, b) = pal(sp[i])
+        let crf = (r * glow * 4096.0).to_u32()
+        let cgf = (g * glow * 4096.0).to_u32()
+        let cbf = (b * glow * 4096.0).to_u32()
+        let x0f = std.f64.floor(sx - rpx)
+        let x1f = std.f64.ceil(sx + rpx)
+        let y0f = std.f64.floor(sy - rpx)
+        let y1f = std.f64.ceil(sy + rpx)
+        let x0 = if x0f < 0.0 { 0u64 } else { x0f.to_u64() }
+        let x1 = if x1f >= hwi.to_f64() { wu - 1u64 } else { x1f.to_u64() }
+        let y0 = if y0f < 0.0 { 0u64 } else { y0f.to_u64() }
+        let y1 = if y1f >= hhi.to_f64() { hu - 1u64 } else { y1f.to_u64() }
+        if x0 > x1 || y0 > y1 { continue }
+        let yy = y0
+        while yy <= y1 {
+            let dy = yy.to_f64() + 0.5 - sy
+            let dy2 = dy * dy
+            let xx = x0
+            while xx <= x1 {
+                let dx = xx.to_f64() + 0.5 - sx
+                let d2 = (dx * dx + dy2) * invz2
+                let ki = (d2 * 4.0).to_u64()
+                if ki < KLEN {
+                    let wt = kern[ki]
+                    if wt > 0 {
+                        let p = yy * wu + xx
+                        cr[p] += (wt * crf) >> 12
+                        cg[p] += (wt * cgf) >> 12
+                        cb[p] += (wt * cbf) >> 12
+                    }
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+    for i in 0..np {
+        let rr = if cr[i] > 65535u32 { 65535u32 } else { cr[i] }
+        let gg = if cg[i] > 65535u32 { 65535u32 } else { cg[i] }
+        let bb = if cb[i] > 65535u32 { 65535u32 } else { cb[i] }
+        fb[i * 4u64] = tm[rr.to_u64()]
+        fb[i * 4u64 + 1u64] = tm[gg.to_u64()]
+        fb[i * 4u64 + 2u64] = tm[bb.to_u64()]
+        fb[i * 4u64 + 3u64] = 255u8
+    }
+}
+
+pub fn main() {
+}

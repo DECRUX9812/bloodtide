@@ -1,0 +1,46 @@
+{
+    "schema": 1,
+    "mode": "gate",
+    "gate_id": "fc95d0af-e099-4b13-8999-0dfde7d07129",
+    "tool_version": "0.1.2",
+    "verifier_id": "19d8a91d7c837b3df805570a6f54de0744b6d85b77ff4a0fa0359fd7423a6c0b",
+    "seed": 42,
+    "requested_per_group": 100,
+    "groups": {
+        "recorded": 16,
+        "fresh": 100,
+        "near": 100
+    },
+    "domain_size": 1156,
+    "distinct": 216,
+    "status": "PASS",
+    "matched_by_group": {
+        "recorded": 16,
+        "fresh": 100,
+        "near": 100
+    },
+    "total": 216,
+    "matched": 216,
+    "first_mismatch": null,
+    "tests_sha256": null,
+    "source_sha256": "6651f79fddf53bc5e32fd8ff0197b97216465528d9961396d1f9b40ac475c5a4",
+    "recording_sha256": "cd34f50315ccf52e6bebdbfc914655a1999bcc5eef1066d170804692b25e6d2a",
+    "cases_sha256": "1ca877fe1803033bb959d669edd18c251b3d14834d7b7a90967783c82b0c336d",
+    "baseline_sha256": "dddd0857786ae280e64fbe8d5d223c9ebb3d8fb8f5fbff675f0b481d1f4be72b",
+    "port_sha256": "bb529e2df18e90b31b735500cc65bffd265243c62cbe5fed66dc254f1452a0d2",
+    "int_range": [
+        -1,
+        32
+    ],
+    "runtime": "node v24.24.0",
+    "compiler": "blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)",
+    "binary_sha256": "3f481284a5e367aac5bb4e43a965fd74397340dc29a0b3052fdeaa09038a6681",
+    "probes_sha256": "d7c4e362777431236d653f7afc6c9731e5c0a71ce5593177b924605ae6db06b3",
+    "answers_sha256": "17fa924e173711cdc4506a5d0a47755f40e473d388487b81c7317c6cd3ad513b",
+    "properties": [],
+    "native_tests": false,
+    "native_test_count": 0,
+    "repeatable": true,
+    "first_violation": null,
+    "warnings": []
+}

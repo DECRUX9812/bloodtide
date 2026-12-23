@@ -1,0 +1,6 @@
+Package {
+    name: "bloodtide-live"
+    version: "0.1.0"
+    entry: "live.main"
+    ffi: Ffi { symbols: ["bt_genome", "bt_init", "bt_step", "bt_prepare", "bt_frame"] }
+}

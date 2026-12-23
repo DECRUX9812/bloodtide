@@ -1,0 +1,1254 @@
+namespace tide
+
+// ============================================================================
+// BLOODTIDE — particle life, simulated and rendered by Blood
+// ============================================================================
+
+const WX: f64 = 0.5625
+const WY: f64 = 1.0
+const RMAX: f64 = 0.075
+const BETA: f64 = 0.3
+const DT: f64 = 0.02
+const FRI_HALF: f64 = 0.045
+
+// ----------------------------------------------------------------------------
+// rng (xorshift64*)
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+fn rng_next(mut st: u64) -> u64 {
+    st ^= st << 13
+    st ^= st >> 7
+    st ^= st << 17
+    st * 2685821657736338717u64
+}
+
+@overflow(wrap)
+fn mixmul(a: u64, b: u64) -> u64 { a * b }
+
+fn rnd01(mut st: u64) -> f64 {
+    let x = rng_next(mut st)
+    let u = x >> 11
+    u.to_f64() / 9007199254740992.0
+}
+
+// ----------------------------------------------------------------------------
+// small vector helpers
+// ----------------------------------------------------------------------------
+
+fn f64vec(n: u64, fill: f64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n)
+    for i in 0..n { v.push(fill) }
+    v
+}
+
+fn u64vec(n: u64, fill: u64) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(n)
+    for i in 0..n { v.push(fill) }
+    v
+}
+
+fn i64vec(n: u64, fill: i64) -> Vec<i64> {
+    let v = Vec.with_capacity<i64>(n)
+    for i in 0..n { v.push(fill) }
+    v
+}
+
+fn u32vec(n: u64, fill: u32) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(n)
+    for i in 0..n { v.push(fill) }
+    v
+}
+
+fn u8vec(n: u64, fill: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for i in 0..n { v.push(fill) }
+    v
+}
+
+// ----------------------------------------------------------------------------
+// the world
+// ----------------------------------------------------------------------------
+
+struct World {
+    n: u64,
+    s: u64,
+    rmax: f64,
+    beta: f64,
+    px: Vec<f64>,
+    py: Vec<f64>,
+    vx: Vec<f64>,
+    vy: Vec<f64>,
+    sp: Vec<u64>,
+    fx: Vec<f64>,
+    fy: Vec<f64>,
+    head: Vec<i64>,
+    nxt: Vec<i64>,
+    nx: u64,
+    ny: u64,
+    cw: f64,
+    ch: f64,
+}
+
+fn make_genome(s: u64, seed: u64) -> Vec<f64> {
+    let st = mixmul(seed, 2654435761u64) + 1234567u64
+    if st == 0 { st = 88172645463325252u64 }
+    let g = Vec.with_capacity<f64>(s * s)
+    for k in 0..(s * s) {
+        let r = rnd01(mut st)
+        g.push(r * 2.0 - 1.0)
+    }
+    g
+}
+
+fn make_world(n: u64, s: u64, seed: u64, rmax: f64) -> World {
+    let st = mixmul(seed, 11400714819323198485u64) + 99u64
+    if st == 0 { st = 88172645463325252u64 }
+    let px = f64vec(n, 0.0)
+    let py = f64vec(n, 0.0)
+    let vx = f64vec(n, 0.0)
+    let vy = f64vec(n, 0.0)
+    let sp = u64vec(n, 0)
+    for i in 0..n {
+        px[i] = rnd01(mut st) * WX
+        py[i] = rnd01(mut st) * WY
+        sp[i] = i % s
+    }
+    let nx = (WX / rmax).to_u64()
+    let ny = (WY / rmax).to_u64()
+    World {
+        n,
+        s,
+        rmax,
+        beta: BETA,
+        px,
+        py,
+        vx,
+        vy,
+        sp,
+        fx: f64vec(n, 0.0),
+        fy: f64vec(n, 0.0),
+        head: i64vec(nx * ny, 0),
+        nxt: i64vec(n, 0),
+        nx,
+        ny,
+        cw: WX / nx.to_f64(),
+        ch: WY / ny.to_f64(),
+    }
+}
+
+fn wrapcell(c: i64, m: i64) -> u64 {
+    let x = c
+    if x < 0 { x += m }
+    if x >= m { x -= m }
+    x.to_u64()
+}
+
+fn cell_of(w: World, x: f64, y: f64) -> (u64, u64) {
+    let ix = (x / w.cw).to_u64()
+    let iy = (y / w.ch).to_u64()
+    let cx = if ix >= w.nx { w.nx - 1 } else { ix }
+    let cy = if iy >= w.ny { w.ny - 1 } else { iy }
+    (cx, cy)
+}
+
+fn force_at(q: f64, a: f64, beta: f64) -> f64 {
+    if q < beta {
+        q / beta - 1.0
+    } else if q < 1.0 {
+        a * (1.0 - std.f64.abs(2.0 * q - 1.0 - beta) / (1.0 - beta))
+    } else {
+        0.0
+    }
+}
+
+fn step(mut w: World, g: Vec<f64>, dt: f64, fr: f64) {
+    let nx = w.nx
+    let ny = w.ny
+    let nc = nx * ny
+    for c in 0..nc { w.head[c] = -1i64 }
+    for i in 0..w.n {
+        let (cx, cy) = cell_of(w, w.px[i], w.py[i])
+        let c = cy * nx + cx
+        w.nxt[i] = w.head[c]
+        w.head[c] = i.to_i64()
+    }
+    let rmax = w.rmax
+    let rmax2 = rmax * rmax
+    let beta = w.beta
+    let invrmax = 1.0 / rmax
+    let s = w.s
+    let hwx = WX * 0.5
+    let hwy = WY * 0.5
+    let nxi = nx.to_i64()
+    let nyi = ny.to_i64()
+    for i in 0..w.n {
+        let xi = w.px[i]
+        let yi = w.py[i]
+        let si = w.sp[i]
+        let (cxi, cyi) = cell_of(w, xi, yi)
+        let fx = 0.0
+        let fy = 0.0
+        for oy in 0..3u64 {
+            let cy2 = wrapcell(cyi.to_i64() + oy.to_i64() - 1i64, nyi)
+            for ox in 0..3u64 {
+                let cx2 = wrapcell(cxi.to_i64() + ox.to_i64() - 1i64, nxi)
+                let c = cy2 * nx + cx2
+                let j = w.head[c]
+                while j >= 0 {
+                    let jj = j.to_u64()
+                    if jj != i {
+                        let dx = w.px[jj] - xi
+                        if dx > hwx { dx -= WX } else if dx < -hwx { dx += WX }
+                        let dy = w.py[jj] - yi
+                        if dy > hwy { dy -= WY } else if dy < -hwy { dy += WY }
+                        let r2 = dx * dx + dy * dy
+                        if r2 > 0.0 && r2 < rmax2 {
+                            let r = std.f64.sqrt(r2)
+                            let a = g[si * s + w.sp[jj]]
+                            let f = force_at(r * invrmax, a, beta)
+                            let inv = f / r
+                            fx += dx * inv
+                            fy += dy * inv
+                        }
+                    }
+                    j = w.nxt[jj]
+                }
+            }
+        }
+        w.fx[i] = fx * rmax
+        w.fy[i] = fy * rmax
+    }
+    for i in 0..w.n {
+        let nvx = w.vx[i] * fr + w.fx[i] * dt
+        let nvy = w.vy[i] * fr + w.fy[i] * dt
+        let x = w.px[i] + nvx * dt
+        let y = w.py[i] + nvy * dt
+        if x < 0.0 { x += WX } else if x >= WX { x -= WX }
+        if y < 0.0 { y += WY } else if y >= WY { y -= WY }
+        w.vx[i] = nvx
+        w.vy[i] = nvy
+        w.px[i] = x
+        w.py[i] = y
+    }
+}
+
+fn friction_factor(dt: f64) -> f64 {
+    std.f64.pow(0.5, dt / FRI_HALF)
+}
+
+// ----------------------------------------------------------------------------
+// the view
+// ----------------------------------------------------------------------------
+
+const R0: f64 = 6.0
+const SIGMA0: f64 = 1.9
+const KLEN: u64 = 256
+const TM_MAX: u64 = 65535
+const DECAY_Q: u32 = 240
+
+fn pal(i: u64) -> (f64, f64, f64) {
+    match i % 8u64 {
+        0u64 => (1.0, 0.10, 0.17)
+        1u64 => (1.0, 0.36, 0.08)
+        2u64 => (1.0, 0.74, 0.26)
+        3u64 => (1.0, 0.14, 0.55)
+        4u64 => (0.58, 0.26, 1.0)
+        5u64 => (0.26, 0.86, 1.0)
+        6u64 => (0.96, 0.93, 0.86)
+        _ => (0.58, 1.0, 0.36),
+    }
+}
+
+struct View {
+    w: u64,
+    h: u64,
+    unit: f64,
+    r: Vec<u32>,
+    g: Vec<u32>,
+    b: Vec<u32>,
+    vig: Vec<u32>,
+    tm: Vec<u8>,
+    kern: Vec<u32>,
+}
+
+fn make_view(w: u64, h: u64, exp_scale: f64) -> View {
+    let np = w * h
+    let r = u32vec(np, 0)
+    let g = u32vec(np, 0)
+    let b = u32vec(np, 0)
+    let vig = u32vec(np, 256)
+    let hw = w.to_f64() * 0.5
+    let hh = h.to_f64() * 0.5
+    for y in 0..h {
+        let ny = (y.to_f64() + 0.5 - hh) / hh
+        for x in 0..w {
+            let nx = (x.to_f64() + 0.5 - hw) / hw
+            let rr = std.f64.sqrt(nx * nx * 0.80 + ny * ny * 0.80)
+            let v = 1.0 - 0.80 * std.f64.pow(rr, 2.4)
+            let vv = if v < 0.0 { 0.0 } else { v }
+            vig[y * w + x] = (vv * 256.0).to_u32()
+        }
+    }
+    let tm = u8vec(TM_MAX + 1, 0)
+    for i in 0..(TM_MAX + 1) {
+        let x = i.to_f64() / exp_scale
+        let val = 255.0 * (1.0 - std.f64.exp(0.0 - x))
+        tm[i] = if val > 254.0 { 254u8 } else { val.to_u8() }
+    }
+    let kern = u32vec(KLEN, 0)
+    for i in 0..KLEN {
+        let d2 = i.to_f64() * 0.25
+        let q = d2 / (2.0 * SIGMA0 * SIGMA0)
+        let wt = std.f64.exp(0.0 - q)
+        let wv = if wt < 0.002 { 0.0 } else { wt }
+        kern[i] = (wv * 4096.0).to_u32()
+    }
+    View { w, h, unit: w.to_f64() / 540.0, r, g, b, vig, tm, kern }
+}
+
+fn view_decay(mut v: View) {
+    let np = v.w * v.h
+    for i in 0..np {
+        v.r[i] = (v.r[i] * DECAY_Q) >> 8
+        v.g[i] = (v.g[i] * DECAY_Q) >> 8
+        v.b[i] = (v.b[i] * DECAY_Q) >> 8
+    }
+}
+
+fn view_clear(mut v: View) {
+    let np = v.w * v.h
+    for i in 0..np {
+        v.r[i] = 0u32
+        v.g[i] = 0u32
+        v.b[i] = 0u32
+    }
+}
+
+struct Cam {
+    cx: f64,
+    cy: f64,
+    z: f64,
+}
+
+fn splat(mut v: View, wd: World, active: u64, cam: Cam, glow: f64) {
+    let W = v.w
+    let H = v.h
+    let wf = W.to_f64()
+    let hf = H.to_f64()
+    let scale = (wf / WX) * cam.z
+    let hwpx = wf * 0.5
+    let hhpx = hf * 0.5
+    let u = v.unit
+    let rpx = R0 * cam.z * u
+    let invz2 = 1.0 / (cam.z * u * cam.z * u)
+    let hwx = WX * 0.5
+    let hwy = WY * 0.5
+    let hwi = W.to_i64()
+    let hhi = H.to_i64()
+    for i in 0..active {
+        let dxw = wd.px[i] - cam.cx
+        if dxw > hwx { dxw -= WX } else if dxw < -hwx { dxw += WX }
+        let dyw = wd.py[i] - cam.cy
+        if dyw > hwy { dyw -= WY } else if dyw < -hwy { dyw += WY }
+        let sx = hwpx + dxw * scale
+        let sy = hhpx + dyw * scale
+        if sx < 0.0 - rpx || sx > wf + rpx || sy < 0.0 - rpx || sy > hf + rpx { continue }
+        let (cr, cg, cb) = pal(wd.sp[i])
+        let crf = (cr * glow * 4096.0).to_u32()
+        let cgf = (cg * glow * 4096.0).to_u32()
+        let cbf = (cb * glow * 4096.0).to_u32()
+        let x0f = std.f64.floor(sx - rpx)
+        let x1f = std.f64.ceil(sx + rpx)
+        let y0f = std.f64.floor(sy - rpx)
+        let y1f = std.f64.ceil(sy + rpx)
+        let x0 = if x0f < 0.0 { 0u64 } else { x0f.to_u64() }
+        let x1 = if x1f >= hwi.to_f64() { W - 1 } else { x1f.to_u64() }
+        let y0 = if y0f < 0.0 { 0u64 } else { y0f.to_u64() }
+        let y1 = if y1f >= hhi.to_f64() { H - 1 } else { y1f.to_u64() }
+        if x0 > x1 || y0 > y1 { continue }
+        let yy = y0
+        while yy <= y1 {
+            let dy = yy.to_f64() + 0.5 - sy
+            let dy2 = dy * dy
+            let xx = x0
+            while xx <= x1 {
+                let dx = xx.to_f64() + 0.5 - sx
+                let d2 = (dx * dx + dy2) * invz2
+                let ki = (d2 * 4.0).to_u64()
+                if ki < KLEN {
+                    let wt = v.kern[ki]
+                    if wt > 0 {
+                        let p = yy * W + xx
+                        v.r[p] += (wt * crf) >> 12
+                        v.g[p] += (wt * cgf) >> 12
+                        v.b[p] += (wt * cbf) >> 12
+                    }
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+}
+
+fn view_resolve(v: View, mut out: Vec<u8>) {
+    let np = v.w * v.h
+    for i in 0..np {
+        let rr = if v.r[i] > 65535u32 { 65535u32 } else { v.r[i] }
+        let gg = if v.g[i] > 65535u32 { 65535u32 } else { v.g[i] }
+        let bb = if v.b[i] > 65535u32 { 65535u32 } else { v.b[i] }
+        let vi = v.vig[i]
+        let r8 = v.tm[rr.to_u64()].to_u32()
+        let g8 = v.tm[gg.to_u64()].to_u32()
+        let b8 = v.tm[bb.to_u64()].to_u32()
+        out[i * 3] = (((r8 + 7u32) * vi) >> 8).to_u8()
+        out[i * 3 + 1] = (((g8 + 3u32) * vi) >> 8).to_u8()
+        out[i * 3 + 2] = (((b8 + 5u32) * vi) >> 8).to_u8()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// cli: probe MODE ...
+// ----------------------------------------------------------------------------
+
+fn arg_str(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+fn arg_u64(i: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(arg_str(i)) ?? 0 }
+fn arg_f64(i: u64) -> f64 needs { std.sys.Env } { std.num.parse_f64(arg_str(i)) ?? 0.0 }
+
+fn run_probe() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let out_path = arg_str(1)
+    let w = arg_u64(2)
+    let h = arg_u64(3)
+    let seed = arg_u64(4)
+    let n = arg_u64(5)
+    let s = arg_u64(6)
+    let warm = arg_u64(7)
+    let sub = arg_u64(8)
+    let nframes = arg_u64(9)
+    let zoom = arg_f64(10)
+    let wid = arg_u64(11)
+    let exp_scale = arg_f64(12)
+    let glow = arg_f64(13)
+    let rmax = arg_f64(14)
+    let g = make_genome(s, seed)
+    let wd = make_world(n, s, seed, rmax)
+    let dt = DT
+    let fr = friction_factor(dt)
+    for k in 0..warm {
+        step(mut wd, g, dt, fr)
+    }
+    let v = make_view(w, h, exp_scale)
+    let cam = Cam { cx: 0.5 * WX, cy: 0.5 * WY, z: zoom }
+    let fsz = w * h * 3
+    let out = std.bytes.Bytes.with_capacity(fsz * nframes)
+    let frame = u8vec(fsz, 0)
+    for k in 0..nframes {
+        for q in 0..sub {
+            step(mut wd, g, dt, fr)
+        }
+        view_decay(mut v)
+        let glow_k = if wid > 0 { glow } else { glow }
+        splat(mut v, wd, n, cam, glow_k)
+        view_resolve(v, mut frame)
+        for i in 0..fsz {
+            out.push_byte(frame[i])
+        }
+        if k % 10 == 0 { std.sys.Stdio.eprintln("probe frame ${k}") }
+    }
+    std.sys.Fs.write(out_path, out.into_vec())?
+}
+
+fn render_into(mut v: View, wd: World, n: u64, cam: Cam, glow: f64, mut out: std.bytes.Bytes, mut frame: Vec<u8>) {
+    view_decay(mut v)
+    splat(mut v, wd, n, cam, glow)
+    view_resolve(v, mut frame)
+    let fsz = v.w * v.h * 3
+    for i in 0..fsz { out.push_byte(frame[i]) }
+}
+
+fn run_aud() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let out_path = arg_str(1)
+    let w = arg_u64(2)
+    let h = arg_u64(3)
+    let seed = arg_u64(4)
+    let n = arg_u64(5)
+    let s = arg_u64(6)
+    let gap = arg_u64(7)
+    let glow = arg_f64(8)
+    let rmax = arg_f64(9)
+    let exp_scale = arg_f64(10)
+    let nframes = arg_u64(11)
+    let g = make_genome(s, seed)
+    let wd = make_world(n, s, seed, rmax)
+    let fr = friction_factor(DT)
+    let v = make_view(w, h, exp_scale)
+    let cam = Cam { cx: 0.5 * WX, cy: 0.5 * WY, z: 1.0 }
+    let fsz = w * h * 3
+    let out = std.bytes.Bytes.with_capacity(fsz * nframes)
+    let frame = u8vec(fsz, 0)
+    for f in 0..nframes {
+        for k in 0..gap {
+            step(mut wd, g, DT, fr)
+        }
+        render_into(mut v, wd, n, cam, glow, mut out, mut frame)
+    }
+    std.sys.Fs.write(out_path, out.into_vec())?
+}
+
+
+// ----------------------------------------------------------------------------
+// the film: 7 scenes, 960 frames at 30 fps (32 s, 120 BPM)
+// ----------------------------------------------------------------------------
+
+const FPS: f64 = 30.0
+
+struct Scene {
+    seed: u64,
+    n: u64,
+    s: u64,
+    rmax: f64,
+    warm: u64,
+    sub: u64,
+    frames: u64,
+    z0: f64,
+    z1: f64,
+    zt: f64,
+    drift: f64,
+    glow: f64,
+    fade_in: f64,
+}
+
+fn scene_of(id: u64) -> Scene {
+    match id {
+        0u64 => Scene { seed: 97, n: 800, s: 7, rmax: 0.085, warm: 260, sub: 2, frames: 120, z0: 1.05, z1: 1.28, zt: 4.0, drift: 0.045, glow: 0.88, fade_in: 1.2 },
+        1u64 => Scene { seed: 12, n: 1400, s: 7, rmax: 0.085, warm: 420, sub: 2, frames: 120, z0: 1.78, z1: 1.52, zt: 4.0, drift: 0.060, glow: 0.82, fade_in: 0.0 },
+        2u64 => Scene { seed: 103, n: 1400, s: 7, rmax: 0.085, warm: 650, sub: 2, frames: 120, z0: 2.15, z1: 1.70, zt: 4.0, drift: 0.070, glow: 0.82, fade_in: 0.0 },
+        3u64 => Scene { seed: 75, n: 1500, s: 7, rmax: 0.085, warm: 780, sub: 2, frames: 120, z0: 1.58, z1: 1.92, zt: 4.0, drift: 0.060, glow: 0.82, fade_in: 0.0 },
+        4u64 => Scene { seed: 27, n: 1500, s: 7, rmax: 0.085, warm: 520, sub: 2, frames: 120, z0: 2.35, z1: 1.32, zt: 4.0, drift: 0.050, glow: 0.82, fade_in: 0.0 },
+        5u64 => Scene { seed: 72, n: 3000, s: 7, rmax: 0.085, warm: 900, sub: 2, frames: 240, z0: 2.85, z1: 0.97, zt: 4.2, drift: 0.030, glow: 0.58, fade_in: 0.0 },
+        _ => Scene { seed: 72, n: 3000, s: 7, rmax: 0.085, warm: 1380, sub: 2, frames: 120, z0: 0.97, z1: 0.92, zt: 4.0, drift: 0.020, glow: 0.62, fade_in: 0.0 },
+    }
+}
+
+fn clamp01(x: f64) -> f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+fn ease_out(x: f64) -> f64 {
+    let u = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u)
+}
+
+fn ease_io(x: f64) -> f64 {
+    let u = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn fi(x: u64) -> f64 {
+    let h = mixmul(x, 2654435761u64) % 1000u64
+    h.to_f64() / 1000.0
+}
+
+fn shock(mut w: World, sx: f64, sy: f64, strength: f64, radius: f64) {
+    let hwx = WX * 0.5
+    let hwy = WY * 0.5
+    for i in 0..w.n {
+        let dx = w.px[i] - sx
+        if dx > hwx { dx -= WX } else if dx < -hwx { dx += WX }
+        let dy = w.py[i] - sy
+        if dy > hwy { dy -= WY } else if dy < -hwy { dy += WY }
+        let d2 = dx * dx + dy * dy
+        if d2 > 0.00000001 && d2 < radius * radius {
+            let d = std.f64.sqrt(d2)
+            let imp = strength * (1.0 - d / radius)
+            w.vx[i] += dx / d * imp
+            w.vy[i] += dy / d * imp
+        }
+    }
+}
+
+fn scene_cam(sc: Scene, f: u64) -> Cam {
+    let t = f.to_f64() / FPS
+    let zt = if sc.zt > 0.0 { sc.zt } else { 4.0 }
+    let u = clamp01(t / zt)
+    let zz = sc.z0 + (sc.z1 - sc.z0) * ease_io(u)
+    let drop_scene = sc.frames == 240u64
+    if drop_scene {
+        zz = sc.z0 + (sc.z1 - sc.z0) * ease_out(u)
+    }
+    let a1 = 6.2831853 * (0.083 * t + 0.11 * fi(sc.seed))
+    let a2 = 6.2831853 * (0.061 * t + 0.37 * fi(sc.seed + 4u64))
+    let cx = WX * 0.5 + sc.drift * std.f64.sin(a1) * 0.9
+    let cy = WY * 0.5 + sc.drift * std.f64.sin(a2) * 1.4
+    let z = zz
+    if drop_scene || sc.warm == 1380u64 {
+        let bt = t % 0.5
+        z = z * (1.0 + 0.014 * std.f64.exp(0.0 - bt * 7.0))
+    }
+    Cam { cx, cy, z }
+}
+
+fn run_film() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let id = arg_u64(1)
+    let out_path = arg_str(2)
+    let w = arg_u64(3)
+    let h = arg_u64(4)
+    let sc = scene_of(id)
+    let g = make_genome(sc.s, sc.seed)
+    let wd = make_world(sc.n, sc.s, sc.seed, sc.rmax)
+    let fr = friction_factor(DT)
+    for k in 0..sc.warm {
+        step(mut wd, g, DT, fr)
+    }
+    std.sys.Stdio.eprintln("scene warm done")
+    let v = make_view(w, h, 3200.0)
+    let fsz = w * h * 3
+    let out = std.bytes.Bytes.with_capacity(fsz * sc.frames)
+    let frame = u8vec(fsz, 0)
+    for f in 0..sc.frames {
+        if sc.frames == 240u64 {
+            if f == 0u64 { shock(mut wd, WX * 0.5, WY * 0.5, 0.26, 0.34) }
+            if f == 120u64 { shock(mut wd, WX * 0.5 + 0.08, WY * 0.5 - 0.12, 0.20, 0.28) }
+        }
+        for q in 0..sc.sub {
+            step(mut wd, g, DT, fr)
+        }
+        let cam = scene_cam(sc, f)
+        let gl = if sc.fade_in > 0.0 {
+            sc.glow * (0.25 + 0.75 * ease_io(clamp01(f.to_f64() / (sc.fade_in * FPS))))
+        } else { sc.glow }
+        view_decay(mut v)
+        splat(mut v, wd, sc.n, cam, gl)
+        view_resolve(v, mut frame)
+        for i in 0..fsz { out.push_byte(frame[i]) }
+        if f % 30u64 == 0u64 { std.sys.Stdio.eprintln("scene frame done") }
+    }
+    std.sys.Fs.write(out_path, out.into_vec())?
+}
+
+
+// ============================================================================
+// SCORE — synthesized sample by sample: 120 BPM, D minor, 32 s, 48 kHz stereo
+// ============================================================================
+
+const SR: f64 = 48000.0
+const TAU: f64 = 6.283185307179586
+const N_AUDIO: u64 = 1536000
+
+fn midi_f(m: f64) -> f64 {
+    440.0 * std.f64.pow(2.0, (m - 69.0) / 12.0)
+}
+
+fn smooth(e0: f64, e1: f64, x: f64) -> f64 {
+    if x <= e0 { return 0.0 }
+    if x >= e1 { return 1.0 }
+    let u = (x - e0) / (e1 - e0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn chord_base(bar: i64) -> i64 {
+    let b = bar % 16
+    if b == 6 || b == 11 { 46 } else if b == 12 { 53 } else if b == 7 || b == 13 { 48 } else { 50 }
+}
+
+fn chord_major(bar: i64) -> bool {
+    let b = bar % 16
+    b == 6 || b == 11 || b == 12 || b == 13
+}
+
+fn bass_root(bar: i64) -> i64 {
+    let b = bar % 16
+    if b == 6 || b == 11 { 34 } else if b == 12 { 41 } else if b == 7 || b == 13 { 36 } else { 38 }
+}
+
+fn push8th(mut v: Vec<i64>, n: i64) {
+    v.push(n)
+    v.push(0)
+}
+
+fn lead_seq() -> Vec<i64> {
+    // 4-bar drop hook, one pitch every 8th (odd 16th slots are rests)
+    let v = Vec.with_capacity<i64>(64)
+    push8th(mut v, 69)
+    push8th(mut v, 74)
+    push8th(mut v, 77)
+    push8th(mut v, 76)
+    push8th(mut v, 74)
+    push8th(mut v, 69)
+    push8th(mut v, 72)
+    push8th(mut v, 74)
+    push8th(mut v, 77)
+    push8th(mut v, 74)
+    push8th(mut v, 70)
+    push8th(mut v, 74)
+    push8th(mut v, 77)
+    push8th(mut v, 79)
+    push8th(mut v, 77)
+    push8th(mut v, 74)
+    push8th(mut v, 72)
+    push8th(mut v, 77)
+    push8th(mut v, 81)
+    push8th(mut v, 79)
+    push8th(mut v, 77)
+    push8th(mut v, 72)
+    push8th(mut v, 74)
+    push8th(mut v, 77)
+    push8th(mut v, 76)
+    push8th(mut v, 79)
+    push8th(mut v, 72)
+    push8th(mut v, 76)
+    push8th(mut v, 79)
+    push8th(mut v, 84)
+    push8th(mut v, 81)
+    push8th(mut v, 79)
+    v
+}
+
+fn lead_pre() -> Vec<i64> {
+    // 2-bar sparse hint, bars 6-7 (Bb, C)
+    let v = Vec.with_capacity<i64>(32)
+    push8th(mut v, 70)
+    push8th(mut v, 74)
+    push8th(mut v, 77)
+    push8th(mut v, 74)
+    push8th(mut v, 70)
+    push8th(mut v, 74)
+    push8th(mut v, 77)
+    push8th(mut v, 81)
+    push8th(mut v, 72)
+    push8th(mut v, 76)
+    push8th(mut v, 79)
+    push8th(mut v, 76)
+    push8th(mut v, 72)
+    push8th(mut v, 76)
+    push8th(mut v, 79)
+    push8th(mut v, 84)
+    v
+}
+
+fn run_audio() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let out_path = arg_str(1)
+    let nsamp = N_AUDIO
+    let hook = lead_seq()
+    let pre = lead_pre()
+    let ob = std.bytes.Bytes.with_capacity(nsamp * 4 + 64)
+    ob.push_bytes([82u8, 73u8, 70u8, 70u8])
+    let datasize: u32 = 6144000u32
+    let fsz: u32 = datasize + 36u32
+    ob.push_u32_le(fsz)
+    ob.push_bytes([87u8, 65u8, 86u8, 69u8])
+    ob.push_bytes([102u8, 109u8, 116u8, 32u8])
+    ob.push_u32_le(16u32)
+    ob.push_u16_le(1u16)
+    ob.push_u16_le(2u16)
+    ob.push_u32_le(48000u32)
+    ob.push_u32_le(192000u32)
+    ob.push_u16_le(4u16)
+    ob.push_u16_le(16u16)
+    ob.push_bytes([100u8, 97u8, 116u8, 97u8])
+    ob.push_u32_le(datasize)
+
+    let rng: u64 = 88172645463325252u64
+    let kick_ph: f64 = 0.0
+    let bass_ph: f64 = 0.0
+    let bass_l: f64 = 0.0
+    let bass_b: f64 = 0.0
+    let lead_ph: f64 = 0.0
+    let lead_l: f64 = 0.0
+    let lead_b: f64 = 0.0
+    let arp_ph: f64 = 0.0
+    let arp_l: f64 = 0.0
+    let arp_b: f64 = 0.0
+    let pad_l: f64 = 0.0
+    let pad_b: f64 = 0.0
+    let rl: f64 = 0.0
+    let rb: f64 = 0.0
+    let pad_ph = f64vec(8, 0.0)
+    let pad_f = f64vec(8, 0.0)
+    let dlen: u64 = 18000
+    let dline = f64vec(dlen, 0.0)
+    let didx: u64 = 0
+    let drng: u64 = 0x9E3779B97F4A7C15u64
+    let last_step: i64 = -1
+    let bass_f: f64 = 73.416
+    let bass_acc: f64 = 0.3
+    let bass_gate: f64 = 0.0
+    let lead_f: f64 = 440.0
+    let lead_gate: f64 = 0.0
+    let lead_acc: f64 = 0.5
+    let arp_f: f64 = 440.0
+    let arp_gate: f64 = 0.0
+    let arp_acc: f64 = 0.5
+    let pad_bar: i64 = -1
+    let snare_ph: f64 = 0.0
+    let hbp_l: f64 = 0.0
+    let hbp_b: f64 = 0.0
+    let crash_l: f64 = 0.0
+    let crash_b: f64 = 0.0
+    let hat_amp: f64 = 0.0
+    let hat_dec: f64 = 40.0
+    let hat_prev: f64 = 0.0
+    let hat_prev2: f64 = 0.0
+    let g_l: f64 = 0.0
+    let g_r: f64 = 0.0
+
+    for nn in 0..nsamp {
+        let t = nn.to_f64() / SR
+        let stepf = t / 0.125
+        let stepu = std.f64.floor(stepf)
+        let step = stepu.to_i64()
+        let st = t - stepu * 0.125
+        let sib = step % 16
+        let bar = step / 16
+
+        // ---- noise
+        rng ^= rng << 13
+        rng ^= rng >> 7
+        rng ^= rng << 17
+        let n1 = ((rng & 0xFFFFFFu64).to_f64() / 8388608.0) - 1.0
+        let n2 = (((rng >> 24) & 0xFFFFFFu64).to_f64() / 8388608.0) - 1.0
+
+        // ---- per-16th setup
+        if step != last_step {
+            last_step = step
+            let broot = bass_root(bar)
+            let boffs = Vec.with_capacity<i64>(16)
+            boffs.push(0)
+            boffs.push(0)
+            boffs.push(12)
+            boffs.push(0)
+            boffs.push(0)
+            boffs.push(0)
+            boffs.push(12)
+            boffs.push(0)
+            boffs.push(0)
+            boffs.push(0)
+            boffs.push(12)
+            boffs.push(0)
+            boffs.push(0)
+            boffs.push(7)
+            boffs.push(12)
+            boffs.push(7)
+            let siu = sib.to_u64()
+            // bass gate: 8th notes (even 16ths) except a skip right before the drop
+            let bgate: f64 = if siu % 2u64 == 0u64 { 1.0 } else { 0.0 }
+            // fill
+            if bgate > 0.0 {
+                let off = boffs[siu / 2u64]
+                bass_f = midi_f((broot + off).to_f64())
+                bass_acc = if off == 12 { 1.0 } else { 0.45 }
+            }
+            bass_gate = bgate
+
+            // arp: 16th notes, chord arpeggio
+            let ab = chord_base(bar)
+            let maj = chord_major(bar)
+            let third: i64 = if maj { 4 } else { 3 }
+            let n0 = ab + 12
+            let n1a = ab + 19
+            let n2a = ab + 24
+            let n3a = ab + 24 + third
+            let patt = Vec.with_capacity<i64>(16)
+            patt.push(n0)
+            patt.push(n1a)
+            patt.push(n2a)
+            patt.push(n3a)
+            patt.push(n2a)
+            patt.push(n1a)
+            patt.push(n2a)
+            patt.push(n3a)
+            patt.push(n0)
+            patt.push(n1a)
+            patt.push(n2a)
+            patt.push(n3a)
+            patt.push(n2a)
+            patt.push(n3a)
+            patt.push(n1a)
+            patt.push(n2a)
+            arp_f = midi_f(patt[siu].to_f64())
+            arp_acc = if siu == 0u64 || siu == 3u64 || siu == 8u64 || siu == 11u64 { 1.0 } else { 0.4 }
+
+            // lead
+            lead_gate = 0.0
+            lead_acc = 0.5
+            if t >= 12.0 && t < 16.0 {
+                let idx = ((step - 96) % 32).to_u64()
+                let p = pre[idx]
+                if p > 0 {
+                    lead_gate = 1.0
+                    lead_f = midi_f(p.to_f64())
+                    if idx % 8u64 == 0u64 { lead_acc = 1.0 }
+                }
+            } else if t >= 20.0 && t < 28.0 {
+                let idx = ((step - 160) % 64).to_u64()
+                let p = hook[idx]
+                if p > 0 {
+                    lead_gate = 1.0
+                    lead_f = midi_f(p.to_f64())
+                    if idx % 8u64 == 0u64 || p >= 77 { lead_acc = 1.0 }
+                }
+            }
+
+            // hats
+            hat_amp = 0.0
+            hat_dec = 50.0
+            if t >= 4.0 && t < 28.0 {
+                if t >= 19.5 && t < 20.0 {
+                    hat_amp = 0.0
+                } else if t >= 20.0 {
+                    // drop: 16th hats, accents on offbeats
+                    if siu % 4u64 == 2u64 { hat_amp = 0.95; hat_dec = 26.0 }
+                    else if siu % 2u64 == 1u64 { hat_amp = 0.34; hat_dec = 70.0 }
+                    else { hat_amp = 0.20; hat_dec = 95.0 }
+                } else if t >= 16.0 {
+                    // build: 16ths rising
+                    let u = (t - 16.0) / 4.0
+                    if siu % 4u64 == 2u64 { hat_amp = 0.80; hat_dec = 30.0 }
+                    else { hat_amp = 0.16 + 0.34 * u; hat_dec = 70.0 + 40.0 * u }
+                } else if t >= 12.0 {
+                    if siu % 2u64 == 0u64 { hat_amp = 0.26; hat_dec = 90.0 }
+                    if siu % 4u64 == 2u64 { hat_amp = 0.86; hat_dec = 26.0 }
+                } else if t >= 8.0 {
+                    if siu % 4u64 == 2u64 { hat_amp = 0.80; hat_dec = 30.0 }
+                    else if siu % 2u64 == 0u64 { hat_amp = 0.20; hat_dec = 90.0 }
+                } else {
+                    if siu % 4u64 == 2u64 { hat_amp = 0.55; hat_dec = 40.0 }
+                }
+            }
+        }
+
+        // ---- kick
+        let tb = std.f64.floor(t / 0.5) * 0.5
+        let ts = t - tb
+        let k_active = tb >= 4.0 && tb < 28.0 && !(tb >= 19.5 && tb < 20.0)
+        let kick_s: f64 = 0.0
+        let kenv: f64 = 0.0
+        if k_active {
+            if ts < 0.0005 { kick_ph = 0.0 }
+            let kfreq = 44.0 + 132.0 * std.f64.exp(0.0 - ts * 30.0)
+            kick_ph += TAU * kfreq / SR
+            let ken = std.f64.exp(0.0 - ts * 6.6) * clamp01(ts / 0.0012)
+            let click = n1 * std.f64.exp(0.0 - ts * 600.0) * 0.55
+            kick_s = (std.f64.sin(kick_ph) * ken + click) * 0.76
+            kenv = std.f64.exp(0.0 - ts * 7.8)
+        }
+
+        // ---- bass (acid)
+        let bass_out: f64 = 0.0
+        if bass_gate > 0.0 && t >= 4.0 && st < 0.118 {
+            let env = clamp01(st / 0.004) * std.f64.exp(0.0 - st * 11.0)
+            bass_ph = bass_ph + bass_f / SR
+            if bass_ph >= 1.0 { bass_ph = bass_ph - 1.0 }
+            let saw = 2.0 * bass_ph - 1.0
+            let sub = std.f64.sin(TAU * bass_ph)
+            let x = 0.72 * saw + 0.30 * sub
+            let open = 620.0 * smooth(16.0, 19.5, t) + if t >= 20.0 { 420.0 } else { 0.0 }
+            let cut = 170.0 + 480.0 * bass_acc + open
+            let fc = 2.0 * std.f64.sin(3.14159265 * cut / SR)
+            bass_l = bass_l + fc * bass_b
+            let bh = x - bass_l - 0.55 * bass_b
+            bass_b = bass_b + fc * bh
+            let duck = 1.0 - 0.72 * kenv
+            bass_out = std.f64.tanh(bass_l * 1.6) * env * duck * 0.30
+        }
+
+        // ---- arp
+        let arp_out: f64 = 0.0
+        if t >= 8.0 && t < 28.0 && st < 0.105 {
+            let env = clamp01(st / 0.002) * std.f64.exp(0.0 - st * 17.0)
+            arp_ph = arp_ph + arp_f / SR
+            if arp_ph >= 1.0 { arp_ph = arp_ph - 1.0 }
+            let tri = if arp_ph < 0.5 { 4.0 * arp_ph - 1.0 } else { 3.0 - 4.0 * arp_ph }
+            let sq = if arp_ph < 0.5 { 0.6 } else { -0.6 }
+            let x = 0.55 * tri + 0.45 * sq
+            let cut = 900.0 + 560.0 * arp_acc
+            if t >= 16.0 && t < 20.0 {
+                let u = (t - 16.0) / 4.0
+                cut = 900.0 + 2600.0 * u * u * (0.55 + 0.45 * arp_acc)
+            } else if t >= 20.0 {
+                cut = 2400.0 + 900.0 * arp_acc + 300.0 * std.f64.sin(t * 2.3)
+            } else if t >= 12.0 {
+                cut = 1300.0 + 700.0 * arp_acc
+            }
+            let fc = 2.0 * std.f64.sin(3.14159265 * cut / SR)
+            arp_l = arp_l + fc * arp_b
+            let ah = x - arp_l - 0.22 * arp_b
+            arp_b = arp_b + fc * ah
+            let g: f64 = 0.52
+            if t >= 12.0 && t < 16.0 { g = 0.60 }
+            if t >= 16.0 && t < 20.0 { g = 0.60 + 0.25 * ((t - 16.0) / 4.0) }
+            if t >= 20.0 { g = 0.72 }
+            arp_out = std.f64.tanh(arp_l * 1.3) * env * g
+        }
+
+        // ---- lead (acid saw/square + delay)
+        let lead_out: f64 = 0.0
+        if lead_gate > 0.0 && st < 0.20 {
+            let env = clamp01(st / 0.003) * std.f64.exp(0.0 - st * 9.0)
+            lead_ph = lead_ph + lead_f / SR
+            if lead_ph >= 1.0 { lead_ph = lead_ph - 1.0 }
+            let saw = 2.0 * lead_ph - 1.0
+            let sq = if lead_ph < 0.5 { 0.65 } else { -0.65 }
+            let x = 0.55 * saw + 0.45 * sq
+            let cut = 700.0 + 700.0 * lead_acc
+            if t >= 12.0 && t < 16.0 { cut = 1100.0 + 900.0 * lead_acc }
+            if t >= 20.0 { cut = 1500.0 + 1400.0 * lead_acc + 300.0 * std.f64.sin(t * 3.3) }
+            let fc = 2.0 * std.f64.sin(3.14159265 * cut / SR)
+            lead_l = lead_l + fc * lead_b
+            let lh = x - lead_l - 0.30 * lead_b
+            lead_b = lead_b + fc * lh
+            let g = if t >= 20.0 { 0.64 } else { 0.46 }
+            lead_out = std.f64.tanh(lead_l * 1.4) * env * g
+        }
+
+        // ---- ping-pong delay (dotted 8th = 0.375 s)
+        let dold = dline[didx]
+        dline[didx] = arp_out * 0.85 + lead_out * 0.85 + dold * 0.44
+        didx += 1
+        if didx >= dlen { didx = 0 }
+        let wet: f64 = dold
+
+        // ---- pad
+        if bar != pad_bar {
+            pad_bar = bar
+            let ab = chord_base(bar)
+            let maj = chord_major(bar)
+            let third: i64 = if maj { 4 } else { 3 }
+            let f0 = midi_f(ab.to_f64())
+            let f1 = midi_f((ab + 7).to_f64())
+            let f2 = midi_f((ab + 12).to_f64())
+            let f3 = midi_f((ab + 12 + third).to_f64())
+            pad_f[0] = f0 * 0.9965
+            pad_f[1] = f0 * 1.0035
+            pad_f[2] = f1 * 0.9970
+            pad_f[3] = f1 * 1.0030
+            pad_f[4] = f2 * 0.9960
+            pad_f[5] = f2 * 1.0040
+            pad_f[6] = f3 * 0.9975
+            pad_f[7] = f3 * 1.0025
+        }
+        let pad_in: f64 = 0.0
+        for k in 0..8u64 {
+            let p = pad_ph[k] + pad_f[k] / SR
+            if p >= 1.0 { p = p - 1.0 }
+            pad_ph[k] = p
+            pad_in += 2.0 * p - 1.0
+        }
+        let sb = t - std.f64.floor(t / 2.0) * 2.0
+        let pad_att = clamp01(sb / 0.22)
+        let pad_gain = (0.30 + 0.70 * smooth(0.0, 2.6, t)) * (1.0 - 0.50 * kenv) * (1.0 - smooth(28.0, 31.5, t) * 0.55)
+        let pad_cut = 300.0 + 140.0 * std.f64.sin(t * 0.37) + 90.0 * std.f64.sin(t * 0.13)
+        if t >= 16.0 && t < 20.0 { pad_cut += 700.0 * smooth(16.0, 20.0, t) }
+        if t >= 20.0 { pad_cut += 900.0 }
+        let padfc = 2.0 * std.f64.sin(3.14159265 * pad_cut / SR)
+        pad_l = pad_l + padfc * pad_b
+        let ph = pad_in * 0.25 * pad_att - pad_l - 0.6 * pad_b
+        pad_b = pad_b + padfc * ph
+        let pad_out: f64 = pad_l * 0.155 * pad_gain
+
+        // ---- hats
+        let hhp = n1 - hat_prev
+        let hhp2 = hhp - hat_prev2
+        hat_prev2 = hat_prev
+        hat_prev = n1
+        let hat_out: f64 = hhp2 * hat_amp * std.f64.exp(0.0 - st * hat_dec) * clamp01(st / 0.0008) * 0.46
+
+        // ---- clap (beats 2 and 4 from 8 s; softer through build)
+        let clap_out: f64 = 0.0
+        if t >= 8.0 && t < 28.0 && !(tb >= 19.5 && tb < 20.0) {
+            let is_clap_beat = (tb * 2.0) % 2.0 == 1.0
+            if is_clap_beat {
+                let cenv = clap_env(ts)
+                let cg: f64 = 0.62
+                if t < 12.0 { cg = 0.42 }
+                if t >= 16.0 && t < 20.0 { cg = 0.50 }
+                if t >= 20.0 { cg = 0.70 }
+                // bandpassed noise around 1.3k
+                let bpfc = 2.0 * std.f64.sin(3.14159265 * 1250.0 / SR)
+                rl = rl + bpfc * rb
+                let rh = n2 - rl - 0.9 * rb
+                rb = rb + bpfc * rh
+                clap_out = std.f64.tanh(rl * 1.6) * cenv * cg * 1.35
+            }
+        }
+
+        // ---- snare roll + riser during the build (16 -> 20 s)
+        let roll_out: f64 = 0.0
+        let riser_out: f64 = 0.0
+        if t >= 16.0 && t < 20.0 {
+            let u = (t - 16.0) / 4.0
+            let roll_step: f64 = if t < 18.0 { 0.125 } else { 0.0625 }
+            let trs = t - std.f64.floor(t / roll_step) * roll_step
+            snare_ph += TAU * (185.0 + 70.0 * u) / SR
+            let renv = clamp01(trs / 0.0008) * std.f64.exp(0.0 - trs * 46.0)
+            let ramp = 0.15 + 0.85 * u * u
+            let body = std.f64.sin(snare_ph) * 0.35
+            roll_out = (n2 * 0.8 + body) * renv * ramp * 0.52
+            // riser: sweeping bandpass noise
+            let rf = 260.0 * std.f64.pow(24.0, u * u)
+            let rfc = 2.0 * std.f64.sin(3.14159265 * rf / SR)
+            let f = 0.0
+            // two cascaded s-v states kept in crash_l/crash_b
+            crash_l = crash_l + rfc * crash_b
+            f = n1 * 0.6 - crash_l - 0.35 * crash_b
+            crash_b = crash_b + rfc * f
+            let sw = std.f64.sin(TAU * (180.0 + 880.0 * u * u) * t) * 0.10
+            riser_out = (crash_l * 0.22 + sw) * u * u * 1.3
+        }
+
+        // ---- impacts at 20.0 and 28.0
+        let imp_out: f64 = 0.0
+        if t >= 20.0 && t < 23.0 {
+            imp_out += impact(t - 20.0, n1, n2)
+        }
+        if t >= 28.0 && t < 31.5 {
+            imp_out += impact(t - 28.0, n1, n2) * 0.9
+        }
+
+        // ---- heartbeat during intro and outro
+        let heart_out: f64 = 0.0
+        if t < 4.2 || t >= 28.0 {
+            let hb = t - std.f64.floor(t) // 1 s period
+            let henv: f64 = 0.0
+            if hb < 0.32 {
+                let ts1 = hb
+                henv += std.f64.sin(TAU * (52.0 - 14.0 * ts1) * ts1) * std.f64.exp(0.0 - ts1 * 15.0) * clamp01(ts1 / 0.006)
+            }
+            if hb >= 0.24 && hb < 0.56 {
+                let ts2 = hb - 0.24
+                henv += 0.72 * std.f64.sin(TAU * (48.0 - 12.0 * ts2) * ts2) * std.f64.exp(0.0 - ts2 * 16.0) * clamp01(ts2 / 0.006)
+            }
+            let hg: f64 = 0.80
+            if t >= 28.0 { hg = 0.80 * (1.0 - smooth(29.8, 31.6, t)) }
+            heart_out = henv * hg
+        }
+
+        // ---- intro bells (sparse, pitched to D minor)
+        let bell_out: f64 = 0.0
+        if t < 5.0 {
+            // events at 0.5, 1.0, 1.25, 2.0, 2.5, 3.0, 3.25, 3.75
+            if t >= 0.5 { bell_out += bell(t - 0.5, 74.0) }
+            if t >= 1.0 { bell_out += bell(t - 1.0, 81.0) }
+            if t >= 1.25 { bell_out += bell(t - 1.25, 77.0) }
+            if t >= 2.0 { bell_out += bell(t - 2.0, 72.0) }
+            if t >= 2.5 { bell_out += bell(t - 2.5, 77.0) }
+            if t >= 3.0 { bell_out += bell(t - 3.0, 81.0) }
+            if t >= 3.25 { bell_out += bell(t - 3.25, 74.0) }
+            if t >= 3.75 { bell_out += bell(t - 3.75, 86.0) }
+        }
+        // outro bell answers
+        if t >= 28.0 {
+            if t >= 29.0 { bell_out += bell(t - 29.0, 74.0) * 0.7 }
+            if t >= 30.0 { bell_out += bell(t - 30.0, 81.0) * 0.5 }
+        }
+
+        // ---- mix
+        let pad_w = pad_out
+        let l: f64 = kick_s + bass_out + arp_out * 0.92 + lead_out + wet * 0.30 + pad_w + hat_out + clap_out + roll_out * 0.9 + riser_out + imp_out + heart_out * 0.68 + bell_out * 0.46
+        let rr: f64 = kick_s + bass_out + arp_out * 0.72 + lead_out * 0.92 + wet * 0.42 + pad_w * 0.88 + hat_out * 0.95 + clap_out * 0.92 + roll_out * 0.8 + riser_out * 0.9 + imp_out + heart_out * 0.68 + bell_out * 0.50
+        // master soft clip
+        l = std.f64.tanh(l * 1.22) * 0.62
+        rr = std.f64.tanh(rr * 1.22) * 0.62
+        // clean tiny fade at the very end
+        let endf = 1.0 - smooth(31.3, 32.0, t)
+        l = l * endf
+        rr = rr * endf
+        g_l = l
+        g_r = rr
+        let li = (l * 32767.0).to_i64()
+        let ri = (rr * 32767.0).to_i64()
+        let lc: i64 = if li > 32767 { 32767 } else if li < -32767 { -32767 } else { li }
+        let rc: i64 = if ri > 32767 { 32767 } else if ri < -32767 { -32767 } else { ri }
+        ob.push_u16_le((lc & 0xFFFF).to_u16())
+        ob.push_u16_le((rc & 0xFFFF).to_u16())
+        if nn % 240000u64 == 0u64 { std.sys.Stdio.eprintln("audio block done") }
+    }
+    std.sys.Fs.write(out_path, ob.into_vec())?
+}
+
+fn clap_env(ts: f64) -> f64 {
+    let e: f64 = 0.0
+    e += std.f64.exp(0.0 - ts * 170.0) * clamp01(ts / 0.0004)
+    if ts >= 0.011 { e += 0.8 * std.f64.exp(0.0 - (ts - 0.011) * 150.0) }
+    if ts >= 0.023 { e += 0.9 * std.f64.exp(0.0 - (ts - 0.023) * 26.0) }
+    e * 0.55
+}
+
+fn impact(ts: f64, n1: f64, n2: f64) -> f64 {
+    let sub = std.f64.sin(TAU * (112.0 * std.f64.exp(0.0 - ts * 3.4) + 36.0) * ts) * std.f64.exp(0.0 - ts * 2.6) * clamp01(ts / 0.002)
+    // crash: high-passed noise with long decay
+    let crash = (n1 - n2 * 0.5) * std.f64.exp(0.0 - ts * 3.2) * 0.22
+    let thump = n2 * std.f64.exp(0.0 - ts * 42.0) * 0.5
+    (sub * 0.95 + thump + crash) * 0.9
+}
+
+fn bell(ts: f64, m: f64) -> f64 {
+    if ts < 0.0 || ts > 2.6 { return 0.0 }
+    let f = midi_f(m)
+    let env = std.f64.exp(0.0 - ts * 2.4) * clamp01(ts / 0.004)
+    let s = std.f64.sin(TAU * f * ts) + 0.42 * std.f64.sin(TAU * f * 2.005 * ts) * std.f64.exp(0.0 - ts * 2.0) + 0.2 * std.f64.sin(TAU * f * 3.01 * ts) * std.f64.exp(0.0 - ts * 6.0)
+    s * env * 0.5
+}
+
+fn run_stats() needs { std.sys.Env, std.sys.Stdio } {
+    let seed = arg_u64(1)
+    let n = arg_u64(2)
+    let s = arg_u64(3)
+    let g = make_genome(s, seed)
+    let wd = make_world(n, s, seed, 0.075)
+    let fr = friction_factor(DT)
+    for k in 0..400 {
+        step(mut wd, g, DT, fr)
+        if k % 50 == 0 {
+            let vmax = 0.0
+            let vsum = 0.0
+            for i in 0..n {
+                let v2 = wd.vx[i] * wd.vx[i] + wd.vy[i] * wd.vy[i]
+                if v2 > vmax { vmax = v2 }
+                vsum += std.f64.sqrt(v2)
+            }
+            std.sys.Stdio.eprintln("step ${k} vmax ${std.f64.sqrt(vmax)} vmean ${vsum / n.to_f64()}")
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let mode = arg_str(0)
+            if mode == "probe" {
+                run_probe()?
+            } else if mode == "aud" {
+                run_aud()?
+            } else if mode == "film" {
+                run_film()?
+            } else if mode == "audio" {
+                run_audio()?
+            } else {
+                run_stats()
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}
+
+test "force law: repulsive in the core, attractive past beta, zero at rmax" {
+    assert force_at(0.0, 1.0, 0.3) < 0.0
+    assert force_at(0.29, 1.0, 0.3) < 0.0
+    assert force_at(0.5, 1.0, 0.3) > 0.0
+    assert force_at(0.5, -1.0, 0.3) < 0.0
+    assert force_at(1.0, 1.0, 0.3) == 0.0
+    assert force_at(0.3, 1.0, 0.3) > -0.0001 && force_at(0.3, 1.0, 0.3) < 0.0001
+    assert force_at(0.45, 1.0, 0.3) > 0.3
+    assert force_at(0.7, 1.0, 0.3) > 0.8
+    assert force_at(0.95, 1.0, 0.3) < 0.2
+}
+
+test "rng stays in the unit interval" {
+    let st = 42u64
+    for i in 0..1000 {
+        let a = rnd01(mut st)
+        assert a >= 0.0 && a < 1.0
+    }
+}

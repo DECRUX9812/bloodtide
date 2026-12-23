@@ -1,0 +1,6 @@
+pub fn port(a0: i64, a1: i64) -> i64 {
+    let x = a0;
+    if x < 0 { x += a1 }
+    if x >= a1 { x -= a1 }
+    x
+}
